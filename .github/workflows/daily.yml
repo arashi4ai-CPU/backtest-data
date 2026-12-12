@@ -1,0 +1,69 @@
+name: 日足データ収集
+on: workflow_dispatch
+permissions:
+  contents: write
+  actions: read
+jobs:
+  daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install yfinance pandas pyarrow
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "edinet-*"
+          path: parts
+          run-id: 48950302297
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: collect
+        run: |
+          python - <<'EOF'
+          import glob, os, time
+          import pandas as pd, yfinance as yf
+          os.makedirs("data", exist_ok=True)
+          fs = glob.glob("parts/**/edinet_*.csv.gz", recursive=True)
+          f = pd.concat([pd.read_csv(x, low_memory=False) for x in fs], ignore_index=True)
+          f.to_csv("data/fundamentals.csv.gz", index=False)
+          codes = sorted(set(f["Code"].astype(str).str[:4]))
+          tick = [c + ".T" for c in codes] + ["^N225", "1306.T", "1321.T"]
+          print(len(tick), "銘柄")
+          frames = []
+          for i in range(0, len(tick), 100):
+              part = tick[i:i + 100]
+              d = None
+              for a in range(4):
+                  try:
+                      d = yf.download(part, start="2014-01-01", auto_adjust=False, actions=True,
+                                      group_by="column", threads=True, progress=False)
+                      break
+                  except Exception as e:
+                      print("retry", e); time.sleep(30 * (a + 1))
+              if d is None or d.empty:
+                  continue
+              s = d.stack(level=1, future_stack=True)
+              s.index.names = ["Date", "Ticker"]
+              s = s.reset_index().dropna(subset=["Close"])
+              frames.append(s)
+              print(i, len(s)); time.sleep(2)
+          p = pd.concat(frames, ignore_index=True)
+          p = p.rename(columns={"Adj Close": "AdjClose", "Stock Splits": "Split"})
+          for c in p.columns:
+              if c not in ("Date", "Ticker"):
+                  p[c] = p[c].astype("float32")
+          p["Year"] = pd.to_datetime(p["Date"]).dt.year
+          for y, g in p.groupby("Year"):
+              g.drop(columns="Year").to_parquet(f"data/daily_{y}.parquet", index=False)
+          print("完了", p["Ticker"].nunique(), "銘柄", len(p), "行")
+          EOF
+      - name: save
+        run: |
+          git config user.name github-actions
+          git config user.email actions@github.com
+          git checkout --orphan data
+          git rm -rf --cached . > /dev/null
+          git add -f data/
+          git commit -m "data"
+          git push -f origin data
