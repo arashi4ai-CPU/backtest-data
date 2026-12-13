@@ -25,7 +25,7 @@ jobs:
           import pandas as pd, yfinance as yf
           os.makedirs("data", exist_ok=True)
           fs = glob.glob("parts/**/edinet_*.csv.gz", recursive=True)
-                   f = pd.concat([pd.read_csv(x, low_memory=False) for x in fs if os.path.getsize(x) > 200], ignore_index=True)
+          f = pd.concat([pd.read_csv(x, low_memory=False) for x in fs if os.path.getsize(x) > 200], ignore_index=True)
           f.to_csv("data/fundamentals.csv.gz", index=False)
           codes = sorted(set(f["Code"].astype(str).str[:4]))
           tick = [c + ".T" for c in codes] + ["^N225", "1306.T", "1321.T"]
