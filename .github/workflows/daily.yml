@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install yfinance pandas pyarrow
+      - run: pip install yfinance pandas pyarrow xlrd requests
       - uses: actions/download-artifact@v4
         with:
           pattern: "edinet-*"
@@ -21,14 +21,29 @@ jobs:
       - name: collect
         run: |
           python - <<'EOF'
-          import glob, os, time
-          import pandas as pd, yfinance as yf
+          import glob, os, re, time, io
+          import pandas as pd, yfinance as yf, requests
           os.makedirs("data", exist_ok=True)
           fs = glob.glob("parts/**/edinet_*.csv.gz", recursive=True)
           f = pd.concat([pd.read_csv(x, low_memory=False) for x in fs if os.path.getsize(x) > 200], ignore_index=True)
           f.to_csv("data/fundamentals.csv.gz", index=False)
-          codes = sorted(set(f["Code"].astype(str).str[:4]))
-          tick = [c + ".T" for c in codes] + ["^N225", "1306.T", "1321.T"]
+          codes = set(f["Code"].astype(str).str[:4])
+          # 東証の上場銘柄一覧（業種区分つき）
+          try:
+              ua = {"User-Agent": "Mozilla/5.0"}
+              page = requests.get("https://www.jpx.co.jp/markets/statistics-equities/misc/01.html", headers=ua, timeout=60).text
+              link = re.search(r'href="([^"]*data_j\.xls)"', page).group(1)
+              if link.startswith("/"):
+                  link = "https://www.jpx.co.jp" + link
+              x = requests.get(link, headers=ua, timeout=120).content
+              lst = pd.read_excel(io.BytesIO(x), dtype=str)
+              lst.to_csv("data/listing.csv", index=False)
+              codes |= set(lst.iloc[:, 1].astype(str).str[:4])
+              print("JPX一覧", len(lst))
+          except Exception as e:
+              print("JPX一覧取得失敗、番号総当たりにします", e)
+              codes |= {str(c) for c in range(1300, 10000)}
+          tick = sorted(c + ".T" for c in codes) + ["^N225", "1306.T", "1321.T", "^GSPC", "^VIX", "JPY=X"]
           print(len(tick), "銘柄")
           frames = []
           for i in range(0, len(tick), 100):
@@ -36,7 +51,7 @@ jobs:
               d = None
               for a in range(4):
                   try:
-                      d = yf.download(part, start="2014-01-01", auto_adjust=False, actions=True,
+                      d = yf.download(part, start="2000-01-01", auto_adjust=False, actions=True,
                                       group_by="column", threads=True, progress=False)
                       break
                   except Exception as e:
@@ -46,13 +61,13 @@ jobs:
               s = d.stack(level=1, future_stack=True)
               s.index.names = ["Date", "Ticker"]
               s = s.reset_index().dropna(subset=["Close"])
+              for c in s.columns:
+                  if c not in ("Date", "Ticker"):
+                      s[c] = s[c].astype("float32")
               frames.append(s)
               print(i, len(s)); time.sleep(2)
           p = pd.concat(frames, ignore_index=True)
           p = p.rename(columns={"Adj Close": "AdjClose", "Stock Splits": "Split"})
-          for c in p.columns:
-              if c not in ("Date", "Ticker"):
-                  p[c] = p[c].astype("float32")
           p["Year"] = pd.to_datetime(p["Date"]).dt.year
           for y, g in p.groupby("Year"):
               g.drop(columns="Year").to_parquet(f"data/daily_{y}.parquet", index=False)
