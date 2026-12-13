@@ -1,0 +1,67 @@
+name: 米国データ収集
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  us:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install yfinance pandas pyarrow lxml requests
+      - name: collect
+        run: |
+          python - <<'EOF'
+          import os, time, io
+          import pandas as pd, yfinance as yf, requests
+          os.makedirs("us", exist_ok=True)
+          ua = {"User-Agent": "Mozilla/5.0"}
+          html = requests.get("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", headers=ua, timeout=60).text
+          sp = pd.read_html(io.StringIO(html))[0]
+          sp.to_csv("us/sp500_list.csv", index=False)
+          tick = sorted(sp["Symbol"].astype(str).str.replace(".", "-", regex=False))
+          idx = ["^GSPC", "^NDX", "^VIX", "^N225", "JPY=X", "SPY", "QQQ", "IWM", "^TNX", "ES=F", "NIY=F", "1306.T", "1321.T"]
+          tick = idx + tick
+          print(len(tick), "銘柄")
+          frames = []
+          for i in range(0, len(tick), 50):
+              part = tick[i:i + 50]
+              d = None
+              for a in range(5):
+                  try:
+                      d = yf.download(part, start="2000-01-01", auto_adjust=False, actions=True,
+                                      group_by="column", threads=False, progress=False)
+                      if d is not None and not d.empty:
+                          break
+                  except Exception as e:
+                      print("retry", e)
+                  time.sleep(20 * (a + 1))
+              if d is None or d.empty:
+                  print("失敗", part); continue
+              s = d.stack(level=1, future_stack=True)
+              s.index.names = ["Date", "Ticker"]
+              s = s.reset_index().dropna(subset=["Close"])
+              for c in s.columns:
+                  if c not in ("Date", "Ticker"):
+                      s[c] = s[c].astype("float32")
+              frames.append(s)
+              print(i, s["Ticker"].nunique(), len(s)); time.sleep(5)
+          p = pd.concat(frames, ignore_index=True)
+          p = p.rename(columns={"Adj Close": "AdjClose", "Stock Splits": "Split"})
+          p["Year"] = pd.to_datetime(p["Date"]).dt.year
+          for y, g in p.groupby("Year"):
+              g.drop(columns="Year").to_parquet(f"us/us_{y}.parquet", index=False)
+          print("完了", p["Ticker"].nunique(), "銘柄", len(p), "行")
+          print("取れなかった指数:", [t for t in idx if t not in set(p["Ticker"])])
+          EOF
+      - name: save
+        run: |
+          git config user.name github-actions
+          git config user.email actions@github.com
+          git checkout --orphan usdata
+          git rm -rf --cached . > /dev/null
+          git add -f us/
+          git commit -m "us data"
+          git push -f origin usdata
